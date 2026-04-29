@@ -1,0 +1,165 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: grip-postgres
+    environment:
+      POSTGRES_DB: grip
+      POSTGRES_USER: grip_user
+      POSTGRES_PASSWORD: grip_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U grip_user -d grip"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: grip-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  neo4j:
+    image: neo4j:5
+    container_name: grip-neo4j
+    environment:
+      NEO4J_AUTH: neo4j/grip_neo4j_pass
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_memory_heap_max__size: 2G
+      NEO4J_dbms_memory_pagecache_size: 1G
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || true"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: grip-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: grip_user
+      RABBITMQ_DEFAULT_PASS: grip_pass
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics check_port_connectivity"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  api:
+    build: ./backend
+    container_name: grip-api
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    environment:
+      DATABASE_URL: postgresql://grip_user:grip_pass@postgres:5432/grip
+      NEO4J_URL: bolt://neo4j:grip_neo4j_pass@neo4j:7687
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://grip_user:grip_pass@rabbitmq:5672/
+      ENVIRONMENT: development
+      SECRET_KEY: dev-secret-key-change-in-production
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  celery-worker:
+    build: ./backend
+    container_name: grip-celery-worker
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+    volumes:
+      - ./backend:/app
+    environment:
+      DATABASE_URL: postgresql://grip_user:grip_pass@postgres:5432/grip
+      NEO4J_URL: bolt://neo4j:grip_neo4j_pass@neo4j:7687
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://grip_user:grip_pass@rabbitmq:5672/
+      ENVIRONMENT: development
+      SECRET_KEY: dev-secret-key-change-in-production
+      ALGORITHM: HS256
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  celery-beat:
+    build: ./backend
+    container_name: grip-celery-beat
+    command: celery -A app.workers.celery_app beat --loglevel=info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    volumes:
+      - ./backend:/app
+    environment:
+      DATABASE_URL: postgresql://grip_user:grip_pass@postgres:5432/grip
+      NEO4J_URL: bolt://neo4j:grip_neo4j_pass@neo4j:7687
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://grip_user:grip_pass@rabbitmq:5672/
+      ENVIRONMENT: development
+      SECRET_KEY: dev-secret-key-change-in-production
+      ALGORITHM: HS256
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    container_name: grip-frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      REACT_APP_API_URL: http://localhost:8000/api/v1
+      REACT_APP_WS_URL: ws://localhost:8000
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  redis_data:
+  neo4j_data:
+  rabbitmq_data:
